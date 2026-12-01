@@ -101,6 +101,10 @@ input[type="date"] {
     display: none;
 }
 
+.failure .btn {
+    margin-top: 12px;
+}
+
 section {
     margin: 20px 10px;
 }
