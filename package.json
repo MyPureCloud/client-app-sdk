@@ -111,9 +111,5 @@
     "typedoc-plugin-markdown": "^2.3.1",
     "typedoc-plugin-no-inherit": "^1.1.10",
     "typescript": "^3.9.5"
-  },
-  "peerDependencies": {
-    "snyk": "1.1297.3",
-    "snyk-to-html": "2.6.0"
   }
 }
