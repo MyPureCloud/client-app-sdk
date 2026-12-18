@@ -6,16 +6,19 @@
 // since browsers block popups not opened from a click. The popup redirects back to this page, so load
 // this script first in <head>. The embedding iframe needs allow-popups in its sandbox.
 
-const AUTH_POPUP_TIMEOUT_MS = 30000;
+// The platform-client-v2 default; SSO and MFA can take a while
+const AUTH_POPUP_TIMEOUT_MS = 120000;
 // How long a timed-out popup can still finish and sign the user in
 const LATE_SIGN_IN_WINDOW_MS = 10 * 60 * 1000;
+const POPUP_CLOSED_CHECK_MS = 1000;
 // Where platform-client-v2 saves the token with setPersistSettings(true)
 const SDK_AUTH_STORAGE_KEY = 'purecloud_auth_data';
 // Marks the OAuth state of popups we open
 const POPUP_STATE_PARAM = 'gcAuthPopup';
-const POPUP_PENDING_KEY_PREFIX = 'gc_auth_popup_pending:';
-const POPUP_RESULT_KEY_PREFIX = 'gc_auth_popup_result:';
 const POPUP_OPENER_API = '__gcAuthPopup';
+const POPUP_BLOCKED_MESSAGE = 'The login window was blocked. Allow popups for this site and try again. ' +
+    'If this app runs inside Genesys Cloud, its sandbox needs allow-popups.';
+const POPUP_ORPHANED_MESSAGE = 'Sign in couldn\'t be completed. Close this window and reload the app.';
 
 // Popup sign ins that can still finish, by nonce
 const popupAttempts = {};
@@ -107,7 +110,10 @@ function getAuthFailureMessage(error) {
     }
     if (isAuthPopupTimeout(error)) {
         return 'Sign in timed out. If the login window is still open, finish signing in there. ' +
-            'Otherwise allow popups for this site and try again.';
+            'Otherwise try again.';
+    }
+    if (error && error.authPopupBlocked === true) {
+        return POPUP_BLOCKED_MESSAGE;
     }
     if (error && error.authPopupFailed === true) {
         return 'Sign in didn\'t finish - ' + errorText(error) + '. Try again.';
@@ -169,14 +175,6 @@ function storageSet(key, value) {
     }
 }
 
-function storageRemove(key) {
-    try {
-        localStorage.removeItem(key);
-    } catch (e) {
-        return;
-    }
-}
-
 function parseJson(value) {
     try {
         return JSON.parse(value) || null;
@@ -221,16 +219,12 @@ function loginWithPopup(client, clientId, redirectUrl) {
     // With no saved token, platform-client-v2 opens the popup straight from the click
     receivedAuthData = null;
     client.setAccessToken(null);
-    sweepStalePopupKeys();
     supersedePopupAttempts();
     const nonce = createNonce();
-    const attempt = { client, settle: null, stopListening: null, expireTimer: null, superseded: false };
+    const attempt = { client, settle: null, expireTimer: null, closedTimer: null, superseded: false };
     popupAttempts[nonce] = attempt;
-    // Lets the popup recognize itself if it can't reach window.opener
-    storageSet(POPUP_PENDING_KEY_PREFIX + nonce, String(Date.now()));
-    attempt.stopListening = onStorageKey(POPUP_RESULT_KEY_PREFIX + nonce, result => receivePopupResult(nonce, result));
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
         attempt.settle = error => {
             attempt.settle = null;
             if (error) {
@@ -260,6 +254,40 @@ function loginWithPopup(client, clientId, redirectUrl) {
             settleAttempt(attempt, popupFailure(error));
         });
     });
+    watchPopupWindow(client, nonce);
+    return promise;
+}
+
+// platform-client-v2 doesn't check that its popup opened or is still open, only its timeout rejects.
+// It keeps the window in the private _authPopupWindow; without that field we just wait for the timeout.
+function watchPopupWindow(client, nonce) {
+    if (!('_authPopupWindow' in client)) {
+        return;
+    }
+    const fail = error => {
+        const attempt = popupAttempts[nonce];
+        endAttempt(nonce);
+        settleAttempt(attempt, error);
+    };
+    const check = firstCheck => {
+        const attempt = popupAttempts[nonce];
+        // Finished, timed out or replaced
+        if (!attempt || !attempt.settle || attempt.superseded) {
+            return;
+        }
+        const popup = client._authPopupWindow;
+        if (firstCheck && !popup) {
+            const error = popupFailure(new Error('The login window was blocked'));
+            error.authPopupBlocked = true;
+            fail(error);
+        } else if (popup && popup.closed) {
+            fail(popupFailure(new Error('The login window was closed')));
+        } else {
+            attempt.closedTimer = setTimeout(() => check(false), POPUP_CLOSED_CHECK_MS);
+        }
+    };
+    // The SDK opens the popup after a promise step
+    popupAttempts[nonce].closedTimer = setTimeout(() => check(true), 0);
 }
 
 // A new sign in replaces earlier ones: their popups still close, but their results are dropped
@@ -283,10 +311,8 @@ function endAttempt(nonce) {
         return;
     }
     delete popupAttempts[nonce];
-    attempt.stopListening();
     clearTimeout(attempt.expireTimer);
-    storageRemove(POPUP_PENDING_KEY_PREFIX + nonce);
-    storageRemove(POPUP_RESULT_KEY_PREFIX + nonce);
+    clearTimeout(attempt.closedTimer);
 }
 
 function receivePopupResult(nonce, result) {
@@ -344,53 +370,8 @@ function saveTokenExpiry(authData) {
     storageSet(SDK_AUTH_STORAGE_KEY, JSON.stringify(stored));
 }
 
-function onStorageKey(key, callback) {
-    const listener = event => {
-        if (event.key !== key) {
-            return;
-        }
-        const value = parseJson(event.newValue);
-        if (value) {
-            callback(value);
-        }
-    };
-    window.addEventListener('storage', listener);
-    return () => window.removeEventListener('storage', listener);
-}
-
 function stopWatching() {
     lateSignInCallback = null;
-}
-
-// Removes keys left by popups that never finished (e.g. the page was closed)
-function sweepStalePopupKeys() {
-    const cutoff = Date.now() - (AUTH_POPUP_TIMEOUT_MS + LATE_SIGN_IN_WINDOW_MS);
-    const stale = [];
-    try {
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            let savedAt = null;
-            let nonce = null;
-            if (key && key.indexOf(POPUP_PENDING_KEY_PREFIX) === 0) {
-                nonce = key.substring(POPUP_PENDING_KEY_PREFIX.length);
-                savedAt = parseInt(localStorage.getItem(key), 10);
-            } else if (key && key.indexOf(POPUP_RESULT_KEY_PREFIX) === 0) {
-                nonce = key.substring(POPUP_RESULT_KEY_PREFIX.length);
-                savedAt = (parseJson(localStorage.getItem(key)) || {}).savedAt;
-            } else {
-                continue;
-            }
-            if (popupAttempts[nonce]) {
-                continue;
-            }
-            if (!(savedAt > cutoff)) {
-                stale.push(key);
-            }
-        }
-    } catch (e) {
-        return;
-    }
-    stale.forEach(storageRemove);
 }
 
 function createNonce() {
@@ -411,7 +392,9 @@ function getOpenerPopupApi() {
     return null;
 }
 
-// When this page is the login popup's redirect, hands the result to the opener and closes
+// When this page is the login popup's redirect, hands the result to the opener and closes.
+// There's no storage fallback: when framed cross-site, the iframe's storage is partitioned from
+// this top-level window's, so only the opener can receive the result.
 function handleAuthPopupLanding() {
     // The login popup is a top-level window
     if (isInIframe()) {
@@ -433,7 +416,6 @@ function handleAuthPopupLanding() {
     if (!nonce || typeof nonce !== 'string') {
         return false;
     }
-    const pendingKey = POPUP_PENDING_KEY_PREFIX + nonce;
     const openerApi = getOpenerPopupApi();
     let openerIsWaiting = false;
     try {
@@ -441,8 +423,6 @@ function handleAuthPopupLanding() {
     } catch (e) {
         openerIsWaiting = false;
     }
-    // Even with no window waiting (e.g. COOP), close rather than run the demo here
-    const isWaitedFor = openerIsWaiting || storageGet(pendingKey) !== null;
 
     let result;
     if (hashParams.access_token) {
@@ -456,31 +436,26 @@ function handleAuthPopupLanding() {
         result = { error: hashParams.error, error_description: hashParams.error_description };
     }
 
+    // Not the platform-client-v2 message: its listener doesn't check the state, so a replaced
+    // popup could complete the newer sign in
+    let delivered = false;
     try {
-        if (!isWaitedFor) {
-            return true;
-        }
-        // Not the platform-client-v2 message: its listener doesn't check the state, so a replaced
-        // popup could complete the newer sign in
-        let delivered = false;
-        try {
-            delivered = !!(openerIsWaiting && openerApi.deliver(nonce, result));
-        } catch (e) {
-            delivered = false;
-        }
-        if (delivered) {
-            storageRemove(pendingKey);
-        } else {
-            // The opener is out of reach (e.g. COOP); it listens for this key
-            storageSet(POPUP_RESULT_KEY_PREFIX + nonce, JSON.stringify(Object.assign({ savedAt: Date.now() }, result)));
-        }
-    } finally {
-        // close() can be refused, so also clear the token from the URL and stop the page
+        delivered = !!(openerIsWaiting && openerApi.deliver(nonce, result));
+    } catch (e) {
+        delivered = false;
+    }
+
+    // Clear the token from the URL and stop the page, so the demo doesn't run in the popup
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (typeof window.stop === 'function') {
+        window.stop();
+    }
+    if (delivered) {
         window.close();
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        if (typeof window.stop === 'function') {
-            window.stop();
-        }
+    } else {
+        // e.g. the app was reloaded or closed, or the window opening this one was cut off
+        document.documentElement.innerHTML = '<body><p>' + POPUP_ORPHANED_MESSAGE + '</p></body>';
+        document.title = 'Sign in';
     }
     return true;
 }

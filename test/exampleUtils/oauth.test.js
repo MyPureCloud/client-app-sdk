@@ -23,7 +23,7 @@ function makeStorage(initial = {}, { blocked = false } = {}) {
     };
 }
 
-function makeEnv({ hash = '', search = '?gcHostOrigin=https%3A%2F%2Fapps.inindca.com&gcTargetEnv=prod', framed = true, opener = null, store = {}, storage, blockStorage = false, tokensMe } = {}) {
+function makeEnv({ hash = '', search = '?gcHostOrigin=https%3A%2F%2Fapps.inindca.com&gcTargetEnv=prod', framed = true, opener = null, store = {}, storage, blockStorage = false, tokensMe, popupBlocked = false, noPopupField = false } = {}) {
     const listeners = {};
     const calls = { postMessage: [], close: 0, stop: 0, replaceState: [], setAccessToken: [], login: [] };
     const st = storage || makeStorage(store, { blocked: blockStorage });
@@ -74,16 +74,24 @@ function makeEnv({ hash = '', search = '?gcHostOrigin=https%3A%2F%2Fapps.inindca
                     else { entry.reject(new Error('[Error] Auth Error: [access_denied]')); }
                 };
                 win.addEventListener('message', onMessage);
+                // Like the SDK's window.open result: null when blocked
+                if (!noPopupField) {
+                    client._authPopupWindow = popupBlocked ? null : { closed: false };
+                }
             }
             calls.login.push(entry);
         })
     };
+    if (!noPopupField) {
+        client._authPopupWindow = null;
+    }
+    const doc = { title: '', documentElement: { innerHTML: '<head></head><body></body>' } };
     const platformClient = undefined; // not a global in real pages
-    const ctx = { window: win, localStorage: st.api, platformClient, console, unescape, Promise, setTimeout, clearTimeout, Uint8Array, JSON, Date, Object, Array, String, parseInt, Error };
+    const ctx = { window: win, document: doc, localStorage: st.api, platformClient, console, unescape, Promise, setTimeout, clearTimeout, Uint8Array, JSON, Date, Object, Array, String, parseInt, Error };
     vm.createContext(ctx);
     vm.runInContext(SRC + '\n;this.__api = { authenticate, watchForSignIn, isSignInRequired, getAuthFailureMessage, IS_AUTH_POPUP_LANDING };', ctx);
     const fireStorage = (key, newValue) => (listeners.storage || []).slice().forEach(fn => fn({ key, newValue }));
-    return { api: ctx.__api, win, storage: st.data, sharedStorage: st, calls, client, fireStorage, listeners };
+    return { api: ctx.__api, win, doc, storage: st.data, sharedStorage: st, calls, client, fireStorage, listeners };
 }
 
 // Opens a popup in `env` and returns the nonce and SDK call
@@ -94,40 +102,36 @@ function openPopup(env) {
     return { p, call, nonce };
 }
 
-// Loads the landing page as a popup of `openerEnv`, sharing its storage unless told otherwise
+// Loads the landing page as a popup of `openerEnv`. It gets its own storage, like a top-level popup
+// of an iframe framed cross-site
 function land(openerEnv, nonce, fragment, extra = {}) {
     return makeEnv(Object.assign({
         hash: `#${fragment}&state=gcAuthPopup%3D${nonce}`,
         opener: openerEnv ? openerEnv.win : null,
-        storage: openerEnv ? openerEnv.sharedStorage : undefined,
         framed: false
     }, extra));
 }
 
 const tick = () => new Promise(r => setImmediate(r));
+const wait = ms => new Promise(r => setTimeout(r, ms));
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 
-test('landing: opener without a waiting sign in gets the result through storage, page closes and stops', () => {
-    const opener = { postMessage() { throw new Error('should not post'); } };
-    const hash = '#access_token=tok123&expires_in=3600&token_type=bearer&state=gcAuthPopup%3Dabc';
-    const env = makeEnv({ framed: false, hash, opener, store: { 'gc_auth_popup_pending:abc': '1' } });
-    assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, true);
-    assert.ok(!('purecloud_auth_data' in env.storage), 'only the opener saves the token, once it accepts it');
-    const handoff = JSON.parse(env.storage['gc_auth_popup_result:abc']);
-    assert.strictEqual(handoff.accessToken, 'tok123');
-    assert.ok(handoff.tokenExpiryTime > Date.now());
-    assert.ok('gc_auth_popup_pending:abc' in env.storage, 'the opener cleans up both keys when it reads the result');
-    assert.strictEqual(env.calls.close, 1);
-    assert.strictEqual(env.calls.stop, 1);
-    assert.ok(!env.calls.replaceState[0].includes('access_token'));
-});
+// The popup isn't closed and shows what to do, so the user isn't left waiting on nothing
+function assertOrphaned(popup) {
+    assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
+    assert.strictEqual(popup.calls.close, 0);
+    assert.strictEqual(popup.calls.stop, 1);
+    assert.match(popup.doc.documentElement.innerHTML, /Sign in couldn't be completed\. Close this window and reload the app\./);
+    assert.ok(!popup.calls.replaceState[0].includes('access_token'));
+    assert.ok(!JSON.parse(popup.storage.purecloud_auth_data || '{}').accessToken, 'the popup never saves the token');
+}
 
-test('landing: error result is handed over without a token', () => {
-    const env = makeEnv({ framed: false, hash: '#error=access_denied&state=gcAuthPopup%3Dabc', store: { 'gc_auth_popup_pending:abc': '1' } });
-    assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, true);
-    assert.strictEqual(JSON.parse(env.storage['gc_auth_popup_result:abc']).error, 'access_denied');
-    assert.ok(!('purecloud_auth_data' in env.storage));
+test('landing: opener out of reach (e.g. partitioned or cut off) shows a message instead of closing', () => {
+    const hash = '#access_token=tok123&expires_in=3600&token_type=bearer&state=gcAuthPopup%3D' + 'a'.repeat(32);
+    const env = makeEnv({ framed: false, hash });
+    assertOrphaned(env);
+    assert.deepStrictEqual(Object.keys(env.storage), [], 'nothing handed over through storage');
 });
 
 test('landing: ignores inline redirect state', () => {
@@ -136,21 +140,26 @@ test('landing: ignores inline redirect state', () => {
     assert.strictEqual(env.calls.stop, 0);
 });
 
-test('landing: unknown nonce closes without handing anything to the opener', () => {
-    const env = makeEnv({ framed: false, hash: '#access_token=t&state=gcAuthPopup%3Dzzz', opener: { postMessage() { throw new Error('should not post'); } } });
-    assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, true);
-    assert.strictEqual(env.calls.close, 1);
-    assert.deepStrictEqual(Object.keys(env.storage), []);
+test('landing: a nonce the opener isn\'t waiting for is not handed over', async () => {
+    const env = makeEnv();
+    const { p } = openPopup(env);
+    let settled = false;
+    p.then(() => { settled = true; }, () => { settled = true; });
+    const popup = land(env, 'f'.repeat(32), 'access_token=t');
+    assertOrphaned(popup);
+    await tick();
+    assert.strictEqual(settled, false);
+    assert.deepStrictEqual(env.calls.setAccessToken, [null]);
 });
 
 test('landing: a framed page is never the login popup', () => {
-    const env = makeEnv({ hash: '#access_token=t&state=gcAuthPopup%3Dabc', store: { 'gc_auth_popup_pending:abc': '1' } });
+    const env = makeEnv({ hash: '#access_token=t&state=gcAuthPopup%3Dabc' });
     assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, false);
     assert.strictEqual(env.calls.stop, 0);
 });
 
 test('landing window: authenticate never settles', async () => {
-    const env = makeEnv({ framed: false, hash: '#access_token=t&state=gcAuthPopup%3Dabc', store: { 'gc_auth_popup_pending:abc': '1' } });
+    const env = makeEnv({ framed: false, hash: '#access_token=t&state=gcAuthPopup%3Dabc' });
     let settled = false;
     env.api.authenticate(env.client, 'inindca.com', 's').then(() => { settled = true; }, () => { settled = true; });
     await tick();
@@ -201,13 +210,63 @@ test('interactive: opens popup to this page with nonce state, cleans up on succe
     const { p, call, nonce } = openPopup(env);
     assert.strictEqual(call.uri, 'https://demo.example.com/demo-client-apps/development/interactionsDemo.html');
     assert.strictEqual(call.opts.authPopupConfiguration.usePopup, true);
-    assert.strictEqual(call.opts.authPopupConfiguration.popupTimeout, 30000);
+    assert.strictEqual(call.opts.authPopupConfiguration.popupTimeout, 120000);
     assert.strictEqual(call.opts.authPopupConfiguration.autoClosePopup, false);
-    assert.ok(('gc_auth_popup_pending:' + nonce) in env.storage);
+    assert.ok(nonce);
+    assert.deepStrictEqual(Object.keys(env.storage), ['purecloud_auth_data'], 'no popup keys in storage');
     call.resolve({ accessToken: 'x' });
     await p;
-    assert.ok(!(('gc_auth_popup_pending:' + nonce) in env.storage));
     assert.strictEqual((env.listeners.storage || []).length, 0);
+});
+
+test('blocked popup fails fast with what to do, Sign in stays available', async () => {
+    const env = makeEnv({ popupBlocked: true });
+    const { p } = openPopup(env);
+    const err = await p.catch(e => e);
+    assert.ok(env.api.isSignInRequired(err));
+    const msg = env.api.getAuthFailureMessage(err);
+    assert.match(msg, /login window was blocked/);
+    assert.match(msg, /sandbox needs allow-popups/);
+});
+
+test('popup closed before signing in fails without waiting for the timeout', async () => {
+    const env = makeEnv();
+    const { p } = openPopup(env);
+    env.client._authPopupWindow.closed = true;
+    const err = await p.catch(e => e);
+    assert.ok(env.api.isSignInRequired(err));
+    assert.match(env.api.getAuthFailureMessage(err), /login window was closed/);
+});
+
+test('popup still open keeps waiting', async () => {
+    const env = makeEnv();
+    const { p } = openPopup(env);
+    let settled = false;
+    p.then(() => { settled = true; }, () => { settled = true; });
+    await wait(5);
+    assert.strictEqual(settled, false);
+});
+
+test('an SDK without _authPopupWindow just waits for its timeout', async () => {
+    const env = makeEnv({ noPopupField: true });
+    const { p, call } = openPopup(env);
+    let settled = false;
+    p.then(() => { settled = true; }, () => { settled = true; });
+    await wait(5);
+    assert.strictEqual(settled, false);
+    call.reject(new Error('[Error] Authentication Popup Timeout'));
+    const err = await p.catch(e => e);
+    assert.match(env.api.getAuthFailureMessage(err), /timed out/);
+});
+
+test('a popup closed after the timeout does not report again', async () => {
+    const env = makeEnv();
+    const { p, call } = openPopup(env);
+    call.reject(new Error('[Error] Authentication Popup Timeout'));
+    const err = await p.catch(e => e);
+    env.client._authPopupWindow.closed = true;
+    await wait(5);
+    assert.match(env.api.getAuthFailureMessage(err), /timed out/);
 });
 
 test('interactive: landing delivers to opener directly before SDK message', async () => {
@@ -217,22 +276,21 @@ test('interactive: landing delivers to opener directly before SDK message', asyn
     assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
     await p;
     assert.deepStrictEqual(env.calls.setAccessToken, [null, 'direct']);
-    assert.ok(!(('gc_auth_popup_result:' + nonce) in env.storage), 'no storage handoff needed when delivered directly');
+    assert.strictEqual(popup.calls.close, 1);
     call.reject(new Error('[Error] Authentication Popup Timeout')); // late SDK result is ignored
     await tick();
 });
 
-test('interactive: COOP (no opener) storage handoff for own nonce resolves', async () => {
+test('interactive: popup with no opener (cross-site partitioned storage) shows a message, iframe not signed in', async () => {
     const env = makeEnv();
     const { p, nonce } = openPopup(env);
-    const popup = land(null, nonce, 'access_token=viaStorage', { storage: env.sharedStorage });
-    assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
-    const key = 'gc_auth_popup_result:' + nonce;
-    assert.ok(key in env.storage);
-    env.fireStorage(key, env.storage[key]);
-    await p;
-    assert.deepStrictEqual(env.calls.setAccessToken, [null, 'viaStorage']);
-    assert.ok(!(key in env.storage), 'opener consumes the handoff key');
+    let settled = false;
+    p.then(() => { settled = true; }, () => { settled = true; });
+    const popup = land(null, nonce, 'access_token=orphan');
+    assertOrphaned(popup);
+    await tick();
+    assert.strictEqual(settled, false, 'the iframe is still waiting, not wrongly signed in');
+    assert.deepStrictEqual(env.calls.setAccessToken, [null]);
 });
 
 test('sign in finished after the timeout still signs the iframe in (opener present)', async () => {
@@ -254,28 +312,12 @@ test('sign in finished after the timeout still signs the iframe in (opener prese
     assert.deepStrictEqual(env.calls.setAccessToken, [null, 'late', 'late']);
 });
 
-test('sign in finished after the timeout still signs the iframe in (COOP, storage only)', async () => {
-    const env = makeEnv();
-    const { p, call, nonce } = openPopup(env);
-    call.reject(new Error('[Error] Authentication Popup Timeout'));
-    await p.catch(() => {});
-    let fired = 0;
-    env.api.watchForSignIn(() => { fired++; });
-    const popup = land(null, nonce, 'access_token=lateStorage', { storage: env.sharedStorage });
-    assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
-    const key = 'gc_auth_popup_result:' + nonce;
-    env.fireStorage(key, env.storage[key]);
-    assert.strictEqual(fired, 1);
-    assert.deepStrictEqual(env.calls.setAccessToken, [null, 'lateStorage']);
-});
-
 test('unrelated token writes do not satisfy an in-flight attempt or the watcher', async () => {
     const env = makeEnv();
-    const { p, call, nonce } = openPopup(env);
+    const { p, call } = openPopup(env);
     let settled = false;
     p.then(() => { settled = true; }, () => { settled = true; });
     env.fireStorage('purecloud_auth_data', JSON.stringify({ accessToken: 'otherTab' }));
-    env.fireStorage('gc_auth_popup_result:' + 'f'.repeat(32), JSON.stringify({ accessToken: 'otherAttempt' }));
     await tick();
     assert.strictEqual(settled, false);
     assert.deepStrictEqual(env.calls.setAccessToken, [null]);
@@ -286,7 +328,6 @@ test('unrelated token writes do not satisfy an in-flight attempt or the watcher'
     env.api.watchForSignIn(() => { fired++; });
     env.fireStorage('purecloud_auth_data', JSON.stringify({ accessToken: 'otherTab2' }));
     assert.strictEqual(fired, 0);
-    assert.ok(nonce);
 });
 
 test('blocked storage still opens the popup and signs in via the opener', async () => {
@@ -336,21 +377,6 @@ test('interactive: landing error delivered directly rejects as retryable', async
     assert.match(env.api.getAuthFailureMessage(err), /access_denied/);
 });
 
-test('stale popup keys are swept when a new attempt starts', async () => {
-    const old = String(Date.now() - 11 * 60 * 1000);
-    const env = makeEnv({ store: {
-        'gc_auth_popup_pending:old': old,
-        'gc_auth_popup_result:old': JSON.stringify({ accessToken: 'stale', savedAt: Number(old) }),
-        'gc_auth_popup_pending:fresh': String(Date.now()),
-        'unrelated': 'keep'
-    } });
-    openPopup(env);
-    assert.ok(!('gc_auth_popup_pending:old' in env.storage));
-    assert.ok(!('gc_auth_popup_result:old' in env.storage));
-    assert.ok('gc_auth_popup_pending:fresh' in env.storage);
-    assert.ok('unrelated' in env.storage);
-});
-
 test('a late result from an older popup does not touch a newer attempt', async () => {
     const env = makeEnv();
     const a = openPopup(env);
@@ -367,7 +393,6 @@ test('a late result from an older popup does not touch a newer attempt', async (
     assert.strictEqual(bSettled, false, 'B is not settled by A');
     assert.notStrictEqual(JSON.parse(env.storage.purecloud_auth_data).accessToken, 'fromA', "A's token is not saved for a reload");
     assert.deepStrictEqual(env.calls.setAccessToken, [null, null], "A's token is not applied");
-    assert.ok(('gc_auth_popup_pending:' + b.nonce) in env.storage, "B's marker is kept");
 
     const popupB = land(env, b.nonce, 'access_token=fromB');
     assert.strictEqual(popupB.api.IS_AUTH_POPUP_LANDING, true);
@@ -375,40 +400,15 @@ test('a late result from an older popup does not touch a newer attempt', async (
     assert.deepStrictEqual(env.calls.setAccessToken, [null, null, 'fromB']);
 });
 
-test('a superseded popup that lands over storage (COOP) is discarded and cleaned up', async () => {
+test('malformed escapes in the fragment still hand off and close', async () => {
     const env = makeEnv();
-    const a = openPopup(env);
-    a.call.reject(new Error('[Error] Authentication Popup Timeout'));
-    await a.p.catch(() => {});
-    const b = openPopup(env);
-    const popupA = land(null, a.nonce, 'access_token=fromA', { storage: env.sharedStorage });
-    assert.strictEqual(popupA.api.IS_AUTH_POPUP_LANDING, true);
-    const key = 'gc_auth_popup_result:' + a.nonce;
-    env.fireStorage(key, env.storage[key]);
-    assert.deepStrictEqual(env.calls.setAccessToken, [null, null]);
-    assert.ok(!(key in env.storage));
-    assert.ok(!(('gc_auth_popup_pending:' + a.nonce) in env.storage));
-    assert.ok(b);
-});
-
-test('sweep keeps markers still inside the late window and our own attempts', async () => {
-    const lateButLive = String(Date.now() - 10 * 60 * 1000 - 5000); // opened 10m5s ago: timeout at 30s + 10m window
-    const env = makeEnv({ store: { 'gc_auth_popup_pending:otherwin': lateButLive } });
-    const a = openPopup(env);
-    a.call.reject(new Error('[Error] Authentication Popup Timeout'));
-    await a.p.catch(() => {});
-    env.storage['gc_auth_popup_pending:' + a.nonce] = '0'; // even an old-looking marker for a live attempt of ours
-    openPopup(env);
-    assert.ok('gc_auth_popup_pending:otherwin' in env.storage);
-    assert.ok(('gc_auth_popup_pending:' + a.nonce) in env.storage);
-});
-
-test('malformed escapes in the fragment still hand off and clean up', () => {
-    const env = makeEnv({ framed: false, hash: '#error=access_denied&error_description=%E0%A4%A&state=gcAuthPopup%3Dabc', store: { 'gc_auth_popup_pending:abc': '1' } });
-    assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, true);
-    assert.strictEqual(env.calls.close, 1);
-    assert.strictEqual(env.calls.stop, 1);
-    assert.ok('gc_auth_popup_result:abc' in env.storage);
+    const { p, nonce } = openPopup(env);
+    const popup = land(env, nonce, 'error=access_denied&error_description=%E0%A4%A');
+    assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
+    assert.strictEqual(popup.calls.close, 1);
+    assert.strictEqual(popup.calls.stop, 1);
+    const err = await p.catch(e => e);
+    assert.match(env.api.getAuthFailureMessage(err), /access_denied/);
 });
 
 test('malformed query string does not break the page', () => {
@@ -448,20 +448,23 @@ test('superseded popup cannot settle the newer attempt through the SDK message l
 });
 
 test('duplicate state in the fragment does not throw', () => {
-    const env = makeEnv({ framed: false, hash: '#access_token=t&state=gcAuthPopup%3Dabc&state=other', store: { 'gc_auth_popup_pending:abc': '1' } });
+    const env = makeEnv({ framed: false, hash: '#access_token=t&state=gcAuthPopup%3Dabc&state=other' });
     assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, false);
-    assert.strictEqual(env.storage['gc_auth_popup_result:abc'], undefined);
+    assert.strictEqual(env.calls.stop, 0);
 });
 
 test('duplicate access_token in the fragment does not throw', () => {
-    const env = makeEnv({ framed: false, hash: '#access_token=t&access_token=u&state=gcAuthPopup%3Dabc', store: { 'gc_auth_popup_pending:abc': '1' } });
+    const env = makeEnv({ framed: false, hash: '#access_token=t&access_token=u&state=gcAuthPopup%3Dabc' });
     assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, false);
 });
 
-test('a fragment key named hasOwnProperty does not break the page', () => {
-    const env = makeEnv({ framed: false, hash: '#hasOwnProperty=x&access_token=t&state=gcAuthPopup%3Dabc', store: { 'gc_auth_popup_pending:abc': '1' } });
-    assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, true);
-    assert.strictEqual(env.calls.close, 1);
+test('a fragment key named hasOwnProperty does not break the page', async () => {
+    const env = makeEnv();
+    const { p, nonce } = openPopup(env);
+    const popup = land(env, nonce, 'hasOwnProperty=x&access_token=t');
+    assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
+    assert.strictEqual(popup.calls.close, 1);
+    await p;
 });
 
 test('a query key named hasOwnProperty does not break popup mode', async () => {
@@ -495,19 +498,17 @@ test('watchForSignIn: authenticate stops it', async () => {
 test('landing: state encoded twice by the login page is still recognized', async () => {
     const env = makeEnv();
     const { p, nonce } = openPopup(env);
-    const popup = makeEnv({ hash: `#access_token=twice&state=gcAuthPopup%253D${nonce}`, opener: env.win, storage: env.sharedStorage, framed: false });
+    const popup = makeEnv({ hash: `#access_token=twice&state=gcAuthPopup%253D${nonce}`, opener: env.win, framed: false });
     assert.strictEqual(popup.api.IS_AUTH_POPUP_LANDING, true);
     await p;
     assert.deepStrictEqual(env.calls.setAccessToken, [null, 'twice']);
 });
 
-test('landing: our popup that no window is waiting for closes instead of running the demo', () => {
-    const env = makeEnv({ hash: '#access_token=orphan&state=gcAuthPopup%3D' + 'a'.repeat(32), framed: false });
-    assert.strictEqual(env.api.IS_AUTH_POPUP_LANDING, true);
-    assert.strictEqual(env.calls.close, 1);
-    assert.strictEqual(env.calls.stop, 1);
-    assert.ok(!env.calls.replaceState[0].includes('access_token'));
-    assert.deepStrictEqual(Object.keys(env.storage), [], 'nothing handed over');
+test('landing: a popup whose app was reloaded shows the message instead of running the demo', async () => {
+    const env = makeEnv();
+    const { nonce } = openPopup(env);
+    const reloaded = makeEnv({ storage: env.sharedStorage });
+    assertOrphaned(land(reloaded, nonce, 'access_token=t'));
 });
 
 test('Sign in after an expired saved token opens the popup without a token check first', async () => {
