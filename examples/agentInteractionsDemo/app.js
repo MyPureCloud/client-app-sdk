@@ -6,7 +6,7 @@ Vue.prototype.$qualityApi = null;
 Vue.prototype.$conversationsApi = null;
 
 const authenticatingComponent = {
-    props: ['errorMessage', 'authenticated'],
+    props: ['errorMessage', 'authenticated', 'signInRequired'],
     template: '#authenticating-template'
 }
 
@@ -141,7 +141,8 @@ new Vue({
             convEvalMap: new Map()
         },
         errorMessage: "",
-        authenticated: false
+        authenticated: false,
+        signInRequired: false
     },
 
     components: {
@@ -149,6 +150,14 @@ new Vue({
         'profile': profileComponent,
         'conversations': conversationsComponent,
         'tester': testerComponent
+    },
+
+    methods: {
+        retryAuth: function () {
+            if (this._authenticateAndLoad) {
+                this._authenticateAndLoad(true);
+            }
+        }
     },
 
     beforeMount() {
@@ -191,6 +200,62 @@ new Vue({
 
         let authenticated = false;
         let agentUserId = "";
+
+        const authenticateAndLoad = (interactive) => {
+            if (this._authInFlight) {
+                return;
+            }
+            this._authInFlight = true;
+            authenticated = false;
+            this.errorMessage = "";
+            this.signInRequired = false;
+            this.authenticated = false;
+
+            authenticate(client, pcEnvironment, state, { interactive: interactive })
+                .then(() => {
+                    authenticated = true;
+                    return usersApi.getUsersMe({ "expand": ["presence"] });
+                })
+                .then(async (profileData) => {
+                    // Process agent's profile data
+                    this.profileData = profileData;
+                    agentUserId = profileData.id;
+
+
+                    try {
+                        const conversations = await getConversationsAndEvaluations(agentUserId);
+                        this.conversationsData.conversations = [];
+                        this.conversationsData.convEvalMap = new Map();
+                        for (var convId in conversations){
+                            this.conversationsData.conversations.push(conversations[convId].conv);
+                            if(conversations[convId].evals.length > 0) this.conversationsData.convEvalMap.set(convId, conversations[convId].evals);
+                        }
+
+                        // Set this boolean to indicated loading complete
+                        this.authenticated = true;
+                    } catch(e) {
+                        console.error(e);
+                        this.errorMessage = "Failed to fetch conversations/evaluations";
+                    }
+                })
+                .catch((err) => {
+                    console.log(err);
+                    this.signInRequired = !authenticated && isSignInRequired(err);
+                    if (this.signInRequired) {
+                        // Signs in if the popup finishes after the timeout
+                        watchForSignIn(() => authenticateAndLoad(false));
+                    }
+                    this.errorMessage =
+                        !authenticated
+                            ? getAuthFailureMessage(err)
+                            : "Failed to fetch/display profile";
+                })
+                .then(() => {
+                    this._authInFlight = false;
+                });
+        };
+
+        this._authenticateAndLoad = authenticateAndLoad;
 
         function getCustomerParticipant(conv) {
             // Function returns null if there is no valid participant found.
@@ -279,37 +344,6 @@ new Vue({
         }
 
         // Authentication and main flow
-        authenticate(client, pcEnvironment, state)
-            .then(() => {
-                authenticated = true;
-                return usersApi.getUsersMe({ "expand": ["presence"] });
-            })
-            .then(async (profileData) => {
-                // Process agent's profile data
-                this.profileData = profileData;
-                agentUserId = profileData.id;
-
-
-                try {
-                    const conversations = await getConversationsAndEvaluations(agentUserId);
-                    for (var convId in conversations){
-                        this.conversationsData.conversations.push(conversations[convId].conv);
-                        if(conversations[convId].evals.length > 0) this.conversationsData.convEvalMap.set(convId, conversations[convId].evals);
-                    }
-
-                    // Set this boolean to indicated loading complete
-                    this.authenticated = true;
-                } catch(e) {
-                    console.error(e);
-                    this.errorMessage = "Failed to fetch conversations/evaluations";
-                }
-            })
-            .catch((err) => {
-                console.log(err);
-                this.errorMessage =
-                    !authenticated
-                        ? "Failed to Authenticate with Genesys Cloud - " + err.message
-                        : "Failed to fetch/display profile";
-            });
+        authenticateAndLoad(false);
     },
 });

@@ -12,15 +12,16 @@
     -->
     <head>
         <meta charset="utf-8">
+        <!-- Must load first: it closes the page when it's the login popup's redirect -->
+        <script src="utils/oauth.js"></script>
         <title>Genesys Cloud client-app-sdk Interactions Demo</title>
 
         <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.5/css/bootstrap.min.css" integrity="sha512-dTfge/zgoMYpP7QbHy4gWMEGsbsdZeCXz7irItjcC3sPUFtf0kuFbDz/ixG7ArTxmDjLXDmezHubeNikyKGVyQ==" crossorigin="anonymous">
         <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.5/css/bootstrap-theme.min.css" integrity="sha384-aUGj/X2zp5rLCbBxumKTCw2Z50WgIr1vs/PFN4praOTvYXWlVyh2UtNUU0KAUhAX" crossorigin="anonymous">
         <link rel="stylesheet" href="https://use.fontawesome.com/releases/v5.2.0/css/all.css" integrity="sha384-hWVjflwFxL6sNzntih27bfxkr27PmbbK/iSvJ+a4+0owXq79v+lsFkW54bOGbiDQ"
             crossorigin="anonymous">
-        <script src="https://sdk-cdn.mypurecloud.com/javascript/157.0.0/purecloud-platform-client-v2.min.js"></script>
+        <script src="https://sdk-cdn.mypurecloud.com/javascript/259.0.0/purecloud-platform-client-v2.min.js"></script>
         <script src="https://sdk-cdn.mypurecloud.com/client-apps/2.6.3/purecloud-client-app-sdk-de77761d.min.js"></script>
-        <script src="utils/oauth.js"></script>
 
         <style>
             body {
@@ -30,6 +31,10 @@
 
             .failure {
                 color: red;
+            }
+
+            .auth-retry {
+                margin-top: 12px;
             }
 
             section.interactions-example .header {
@@ -104,7 +109,8 @@
             Authenticating to Genesys Cloud <span class="fas fa-spinner fa-spin"></span>
         </section>
         <section class="failure hidden">
-            Sorry, an error has occurred.
+            <p class="failure-message">Sorry, an error has occurred.</p>
+            <button type="button" class="auth-retry hidden">Sign in</button>
         </section>
 
         <section class="interactions-example hidden">
@@ -195,115 +201,135 @@
 
                 // Authenticate with Genesys Cloud
                 let authenticatingEl = document.querySelector('.authenticating');
-                setHidden(authenticatingEl, false);
+                let retryButton = document.querySelector('.auth-retry');
+                let authInFlight = false;
 
-                let authenticated = false;
-                let userDataAcquired = false;
-                let canViewInteraction = false;
-                let canViewWrapUpCodes = false;
+                function startAuth(interactive) {
+                    if (authInFlight) {
+                        return;
+                    }
+                    authInFlight = true;
+                    let authenticated = false;
+                    let userDataAcquired = false;
+                    let canViewInteraction = false;
+                    let canViewWrapUpCodes = false;
 
-                authenticate(client, pcEnvironment, state)
-                    .then(() => {
-                        authenticated = true;
-                        return new platformClient.UsersApi().getUsersMe({ 'expand': ['authorization'] })
-                    })
-                    .then(profileData => {
-                        userDataAcquired = true;
+                    setHidden(retryButton, true);
+                    setErrorState(null);
+                    setHidden(authenticatingEl, false);
 
-                        // Check if the current user will be able to view interaction details
-                        let permissions = profileData.authorization.permissions;
-                        if (checkPermission(permissions, 'analytics:conversationDetail:view') &&
-                            checkPermission(permissions, 'analytics:conversationAggregate:view') &&
-                            (checkPermission(permissions, 'conversation:communication:view') ||
-                             checkPermission(permissions, 'quality:evaluation:add') ||
-                             checkPermission(permissions, 'quality:calibration:view') ||
-                             checkPermission(permissions, 'quality:evaluation:editScore'))) {
-                            canViewInteraction = true;
-                        }
+                    authenticate(client, pcEnvironment, state, { interactive: interactive })
+                        .then(() => {
+                            authenticated = true;
+                            return new platformClient.UsersApi().getUsersMe({ 'expand': ['authorization'] })
+                        })
+                        .then(profileData => {
+                            userDataAcquired = true;
 
-                        if (checkPermission(permissions, 'routing:wrapupCode:view')) {
-                            canViewWrapUpCodes = true;
-                        }
-
-                        let interactionExampleEl = document.querySelector('section.interactions-example');
-                        let interactionsHeaderEl = document.querySelector('section.interactions-example .header');
-                        let reloadButtonEl = document.querySelector('button.reload-interactions');
-                        let reloadingEl = document.querySelector('.reloading');
-                        let conversationsTable = document.querySelector('table.interactions');
-                        let conversationsTableBody = conversationsTable.querySelector('tbody');
-
-                        setHidden(authenticatingEl, true);
-
-                        // Update user data markup
-                        interactionsHeaderEl.querySelector('.user-name').appendChild(document.createTextNode(' ' + profileData.name));
-                        interactionsHeaderEl.querySelector('.interaction-detail-access').appendChild(document.createTextNode(' ' + (canViewInteraction ? 'Yes' : 'No')));
-
-                        function reloadInteractions() {
-                            if (reloadButtonEl.disabled) {
-                                // Poor man's debounce: A click event snuck through before js could disable; ignore it
-                                return;
+                            // Check if the current user will be able to view interaction details
+                            let permissions = profileData.authorization.permissions;
+                            if (checkPermission(permissions, 'analytics:conversationDetail:view') &&
+                                checkPermission(permissions, 'analytics:conversationAggregate:view') &&
+                                (checkPermission(permissions, 'conversation:communication:view') ||
+                                 checkPermission(permissions, 'quality:evaluation:add') ||
+                                 checkPermission(permissions, 'quality:calibration:view') ||
+                                 checkPermission(permissions, 'quality:evaluation:editScore'))) {
+                                canViewInteraction = true;
                             }
 
-                            reloadButtonEl.disabled = true;
-
-                            // Set base state for reload op
-                            setErrorState(null);
-                            setHidden(reloadingEl, false);
-                            setHidden(conversationsTable, true);
-                            // Remove all rows of table
-                            while (conversationsTableBody.firstChild) {
-                                conversationsTableBody.removeChild(conversationsTableBody.firstChild);
+                            if (checkPermission(permissions, 'routing:wrapupCode:view')) {
+                                canViewWrapUpCodes = true;
                             }
 
-                            getUserConversationHistory(profileData.id, 30, canViewWrapUpCodes).then(function (conversations) {
-                                setHidden(reloadingEl, true);
+                            let interactionExampleEl = document.querySelector('section.interactions-example');
+                            let interactionsHeaderEl = document.querySelector('section.interactions-example .header');
+                            let reloadButtonEl = document.querySelector('button.reload-interactions');
+                            let reloadingEl = document.querySelector('.reloading');
+                            let conversationsTable = document.querySelector('table.interactions');
+                            let conversationsTableBody = conversationsTable.querySelector('tbody');
 
-                                if (conversations.length === 0) {
-                                    setErrorState('No conversations were found for you in the past 30 days');
-                                    reloadButtonEl.disabled = false;
+                            setHidden(authenticatingEl, true);
+
+                            // Update user data markup
+                            interactionsHeaderEl.querySelector('.user-name').textContent = 'Name: ' + profileData.name;
+                            interactionsHeaderEl.querySelector('.interaction-detail-access').textContent = 'Interaction Detail Access: ' + (canViewInteraction ? 'Yes' : 'No');
+
+                            function reloadInteractions() {
+                                if (reloadButtonEl.disabled) {
+                                    // Poor man's debounce: A click event snuck through before js could disable; ignore it
                                     return;
                                 }
 
-                                conversations.forEach(function (currConvo) {
-                                    // Build listener
-                                    let currClickListener = function () {
-                                        if (canViewInteraction) {
-                                            clientApp.conversations.showInteractionDetails(currConvo.conversationId);
-                                        } else {
-                                            // Note: Normally, we wouldn't show a user an action they can't perform;
-                                            // however, this is a dev tool and missing permissions is valuable information to convey
-                                            setErrorState('You do not have the proper permissions to view interactions.');
-                                        }
+                                reloadButtonEl.disabled = true;
+
+                                // Set base state for reload op
+                                setErrorState(null);
+                                setHidden(reloadingEl, false);
+                                setHidden(conversationsTable, true);
+                                // Remove all rows of table
+                                while (conversationsTableBody.firstChild) {
+                                    conversationsTableBody.removeChild(conversationsTableBody.firstChild);
+                                }
+
+                                getUserConversationHistory(profileData.id, 30, canViewWrapUpCodes).then(function (conversations) {
+                                    setHidden(reloadingEl, true);
+
+                                    if (conversations.length === 0) {
+                                        setErrorState('No conversations were found for you in the past 30 days');
+                                        reloadButtonEl.disabled = false;
+                                        return;
                                     }
-                                    conversationsTableBody.appendChild(buildTrFromConversation(currConvo, canViewWrapUpCodes, currClickListener));
+
+                                    conversations.forEach(function (currConvo) {
+                                        // Build listener
+                                        let currClickListener = function () {
+                                            if (canViewInteraction) {
+                                                clientApp.conversations.showInteractionDetails(currConvo.conversationId);
+                                            } else {
+                                                // Note: Normally, we wouldn't show a user an action they can't perform;
+                                                // however, this is a dev tool and missing permissions is valuable information to convey
+                                                setErrorState('You do not have the proper permissions to view interactions.');
+                                            }
+                                        }
+                                        conversationsTableBody.appendChild(buildTrFromConversation(currConvo, canViewWrapUpCodes, currClickListener));
+                                    });
+
+                                    setHidden(conversationsTable, false);
+                                    reloadButtonEl.disabled = false;
+                                }).catch(function (reason) {
+                                    setHidden(reloadingEl, true);
+                                    setErrorState('Failed to fetch your conversations');
+                                    reloadButtonEl.disabled = false;
                                 });
+                            }
 
-                                setHidden(conversationsTable, false);
-                                reloadButtonEl.disabled = false;
-                            }).catch(function (reason) {
-                                setHidden(reloadingEl, true);
-                                setErrorState('Failed to fetch your conversations');
-                                reloadButtonEl.disabled = false;
-                            });
-                        }
+                            // Replace the button so a retried sign in doesn't add a second listener
+                            reloadButtonEl.replaceWith(reloadButtonEl.cloneNode(true));
+                            reloadButtonEl = document.querySelector('button.reload-interactions');
+                            reloadButtonEl.addEventListener('click', reloadInteractions);
 
-                        reloadButtonEl.addEventListener('click', reloadInteractions);
+                            // Trigger initial fetch of interactions, will set state accordingly (i.e. disable the button)
+                            reloadInteractions();
 
-                        // Trigger initial fetch of interactions, will set state accordingly (i.e. disable the button)
-                        reloadInteractions();
+                            // Now, safe to show the interactions example
+                            setHidden(interactionExampleEl, false);
+                        })
+                        .catch(function (err) {
+                            setHidden(authenticatingEl, true);
 
-                        // Now, safe to show the interactions example
-                        setHidden(interactionExampleEl, false);
-                    })
-                    .catch(function (err) {
-                        setHidden(authenticatingEl, true);
+                            if (!authenticated) {
+                                setErrorState(getAuthFailureMessage(err), isSignInRequired(err));
+                            } else if (!userDataAcquired) {
+                                setErrorState('Failed to locate user in Genesys Cloud');
+                            }
+                        })
+                        .then(function () {
+                            authInFlight = false;
+                        });
+                }
 
-                        if (!authenticated) {
-                            setErrorState('Failed to Authenticate with Genesys Cloud - ' + err.message);
-                        } else if (!userDataAcquired) {
-                            setErrorState('Failed to locate user in Genesys Cloud');
-                        }
-                    });
+                retryButton.addEventListener('click', () => startAuth(true));
+                startAuth(false);
 
                 // -- Utility Functions
 
@@ -318,10 +344,15 @@
                 /**
                  * Sets the base mode of the app to error and show the provided message
                  */
-                function setErrorState(errorMsg) {
+                function setErrorState(errorMsg, showAuthRetry) {
                     let failureEl = document.querySelector('.failure');
-                    failureEl.textContent = errorMsg || '';
+                    failureEl.querySelector('.failure-message').textContent = errorMsg || '';
                     setHidden(failureEl, !errorMsg);
+                    setHidden(document.querySelector('.auth-retry'), !showAuthRetry);
+                    if (showAuthRetry) {
+                        // Signs in if the popup finishes after the timeout
+                        watchForSignIn(() => startAuth(false));
+                    }
                 }
 
                 function isPermission(item, targetItem) {

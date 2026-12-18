@@ -59,75 +59,113 @@ document.addEventListener('DOMContentLoaded', function () {
         });
 
     // Authenticate with Genesys Cloud
-    let authenticated = false;
-    let userDataAcquired = false;
+    let retryButton = document.querySelector('.auth-retry');
+    let authInFlight = false;
 
-    authenticate(client, pcEnvironment, state)
-        .then(() => {
-            updateProgressBar(100);
-            authenticated = true;
-            return new platformClient.UsersApi().getUsersMe({
-                expand: ['authorization']
-            });
-        })
-        .then(profileData => {
-            userDataAcquired = true;
-            // Check if the current user will be able to view external contacts
-            let permissions = profileData.authorization.permissions;
-            if (checkPermission(permissions, 'externalContacts:contact:view')) {
-                requestExternalContacts().then(data => {
-                    // Hide progress bar after auth is done and promise resolved
-                    let authenticatingEl = document.querySelector('.authenticating');
-                    authenticatingEl.classList.add('hidden');
-                    let entities = data.entities;
-                    // Build table with data from api call
-                    for (let i = 0; i < entities.length; i++) {
-                        let hasOrg = !!entities[i].externalOrganization;
-                        document.getElementById('tableBody').insertAdjacentHTML('beforeend',
-                            `<tr>
-                                <td>
-                                    <a id="entity-${i}"></a>
-                                </td>
-                                <td>
-                                    <a id="org-${i}"></a>
-                                </td>
-                            </tr>`
-                        );
-                        // Attach listeners to entities to call sdk methods
-                        let entity = document.getElementById(`entity-${i}`);
-                        entity.addEventListener('click', function () {
-                            clientApp.externalContacts.showExternalContactProfile(entities[i].id);
-                        });
-                        entity.appendChild(document.createTextNode(`${entities[i].lastName}, ${entities[i].firstName}`));
-                        if (hasOrg) {
-                            let org = document.getElementById(`org-${i}`);
-                            let orgId = entities[i].externalOrganization.id;
-                            org.addEventListener('click', function () {
-                                clientApp.externalContacts.showExternalOrganizationProfile(orgId);
-                            });
-                            org.appendChild(document.createTextNode(orgId));
-                        }
-                    }
-                }).catch(err => {
-                    setErrorState(err.message);
+    function startAuth(interactive) {
+        if (authInFlight) {
+            return;
+        }
+        authInFlight = true;
+        let authenticated = false;
+        let userDataAcquired = false;
+
+        setHidden(retryButton, true);
+        document.querySelector('.progress-bar').classList.remove('progress-bar-danger');
+        document.querySelector('.progress-label').innerText = 'Authenticating to Genesys Cloud';
+        document.querySelector('.authenticating').classList.remove('hidden');
+        updateProgressBar(80);
+
+        authenticate(client, pcEnvironment, state, { interactive: interactive })
+            .then(() => {
+                updateProgressBar(100);
+                authenticated = true;
+                return new platformClient.UsersApi().getUsersMe({
+                    expand: ['authorization']
                 });
-            } else {
-                setErrorState('You do not have the proper permissions to view external contacts.');
-            }
-        })
-        .catch(err => {
-            if (!authenticated) {
-                setErrorState('Failed to Authenticate with Genesys Cloud - ' + err.message);
-            } else if (!userDataAcquired) {
-                setErrorState('Failed to locate user in Genesys Cloud');
-            }
-        });
+            })
+            .then(profileData => {
+                userDataAcquired = true;
+                // Check if the current user will be able to view external contacts
+                let permissions = profileData.authorization.permissions;
+                if (checkPermission(permissions, 'externalContacts:contact:view')) {
+                    requestExternalContacts().then(data => {
+                        // Hide progress bar after auth is done and promise resolved
+                        let authenticatingEl = document.querySelector('.authenticating');
+                        authenticatingEl.classList.add('hidden');
+                        let entities = data.entities;
+                        // Build table with data from api call
+                        document.getElementById('tableBody').textContent = '';
+                        for (let i = 0; i < entities.length; i++) {
+                            let hasOrg = !!entities[i].externalOrganization;
+                            document.getElementById('tableBody').insertAdjacentHTML('beforeend',
+                                `<tr>
+                                    <td>
+                                        <a id="entity-${i}"></a>
+                                    </td>
+                                    <td>
+                                        <a id="org-${i}"></a>
+                                    </td>
+                                </tr>`
+                            );
+                            // Attach listeners to entities to call sdk methods
+                            let entity = document.getElementById(`entity-${i}`);
+                            entity.addEventListener('click', function () {
+                                clientApp.externalContacts.showExternalContactProfile(entities[i].id);
+                            });
+                            entity.appendChild(document.createTextNode(`${entities[i].lastName}, ${entities[i].firstName}`));
+                            if (hasOrg) {
+                                let org = document.getElementById(`org-${i}`);
+                                let orgId = entities[i].externalOrganization.id;
+                                org.addEventListener('click', function () {
+                                    clientApp.externalContacts.showExternalOrganizationProfile(orgId);
+                                });
+                                org.appendChild(document.createTextNode(orgId));
+                            }
+                        }
+                    }).catch(err => {
+                        setErrorState(err.message);
+                    });
+                } else {
+                    setErrorState('You do not have the proper permissions to view external contacts.');
+                }
+            })
+            .catch(err => {
+                if (!authenticated) {
+                    setErrorState(getAuthFailureMessage(err), isSignInRequired(err));
+                } else if (!userDataAcquired) {
+                    setErrorState('Failed to locate user in Genesys Cloud');
+                }
+            })
+            .then(function () {
+                authInFlight = false;
+            });
+    }
 
-    function setErrorState(errorMsg) {
+    retryButton.addEventListener('click', () => startAuth(true));
+    startAuth(false);
+
+    function setErrorState(errorMsg, showAuthRetry) {
         // Display error text in progress bar
         document.querySelector('.progress-label').innerText = errorMsg;
         document.querySelector('.progress-bar').className += ' progress-bar-danger';
         updateProgressBar(100);
+        setHidden(document.querySelector('.auth-retry'), !showAuthRetry);
+        if (showAuthRetry) {
+            // Signs in if the popup finishes after the timeout
+            watchForSignIn(() => startAuth(false));
+        }
+    }
+
+    function setHidden(el, hidden) {
+        if (!el) {
+            return;
+        }
+        if (hidden) {
+            el.classList.add('hidden');
+        } else {
+            el.classList.remove('hidden');
+        }
     }
 
     /**

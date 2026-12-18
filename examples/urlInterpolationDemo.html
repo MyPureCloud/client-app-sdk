@@ -108,9 +108,9 @@
                         const interactionType = getParamValue(currParam);
                         currLiDt = '<dt>{{gcInteractionType}}</dt>';
                         currLiDd.textContent = interactionType;
-                    } else if(['usePopupAuth', 'pcUsePopupAuth'].indexOf(currParam[0]) !== -1){
+                    } else if(['usePopupAuth', 'pcUsePopupAuth', 'gcUsePopupAuth'].indexOf(currParam[0]) !== -1){
                         usePopupAuth = getParamValue(currParam)
-                        currLiDt = '<dt>{{pcUsePopupAuth}}</dt>';
+                        currLiDt = currParam[0] === 'gcUsePopupAuth' ? '<dt>{{gcUsePopupAuth}}</dt>' : '<dt>{{pcUsePopupAuth}}</dt>';
                         currLiDd.textContent = usePopupAuth;
                     } else if (currParam[0] === 'gcHostOrigin') {
                         gcHostOrigin = getParamValue(currParam)

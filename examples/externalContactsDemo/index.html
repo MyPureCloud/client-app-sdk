@@ -14,6 +14,8 @@
 
 <head>
     <meta charset="utf-8">
+    <!-- Must load first: it closes the page when it's the login popup's redirect -->
+    <script src="../utils/oauth.js"></script>
     <title>Genesys Cloud client-app-sdk External Contacts Demo</title>
 
     <link rel="stylesheet" href="style.css">
@@ -23,9 +25,8 @@
     <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.5/css/bootstrap-theme.min.css"
         integrity="sha384-aUGj/X2zp5rLCbBxumKTCw2Z50WgIr1vs/PFN4praOTvYXWlVyh2UtNUU0KAUhAX" crossorigin="anonymous">
 
-    <script src="https://sdk-cdn.mypurecloud.com/javascript/157.0.0/purecloud-platform-client-v2.min.js"></script>
+    <script src="https://sdk-cdn.mypurecloud.com/javascript/259.0.0/purecloud-platform-client-v2.min.js"></script>
     <script src="https://sdk-cdn.mypurecloud.com/client-apps/2.6.3/purecloud-client-app-sdk-de77761d.min.js"></script>
-    <script src="../utils/oauth.js"></script>
     <script src="script.js"></script>
 </head>
 
@@ -41,6 +42,7 @@
             <div class="progress-bar"></div>
             <span class="progress-label">Authenticating to Genesys Cloud</span>
         </div>
+        <button type="button" class="auth-retry hidden">Sign in</button>
     </section>
 
     <table class="contacts table">

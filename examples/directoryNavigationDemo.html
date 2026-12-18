@@ -11,11 +11,12 @@
           and javascript libraries to fit within your development environment.
     -->
     <head>
+        <!-- Must load first: it closes the page when it's the login popup's redirect -->
+        <script src="utils/oauth.js"></script>
         <title>Genesys Cloud Profile Example</title>
 
-        <script src="https://sdk-cdn.mypurecloud.com/javascript/157.0.0/purecloud-platform-client-v2.min.js"></script>
+        <script src="https://sdk-cdn.mypurecloud.com/javascript/259.0.0/purecloud-platform-client-v2.min.js"></script>
         <script src="https://sdk-cdn.mypurecloud.com/client-apps/2.6.3/purecloud-client-app-sdk-de77761d.min.js"></script>
-        <script src="utils/oauth.js"></script>
 
         <style>
             body {
@@ -74,6 +75,10 @@
             .hidden {
                 display: none
             }
+
+            .auth-retry {
+                margin-top: 12px;
+            }
         </style>
     </head>
 
@@ -86,7 +91,8 @@
             Authenticating to Genesys Cloud ...
         </section>
         <section class="failure hidden">
-            Sorry, an error has occurred.
+            <p class="failure-message">Sorry, an error has occurred.</p>
+            <button type="button" class="auth-retry hidden">Sign in</button>
         </section>
         <section class="user-profile hidden">
             <a href="#" class="profile-link" aria-label="Click to view user's profile in Genesys Cloud">
@@ -141,39 +147,63 @@
                 return;
             }
             // Authenticate with Genesys Cloud
-            let authenticated = false;
             let authenticatingEl = document.querySelector('.authenticating');
-            setHidden(authenticatingEl, false);
-            authenticate(client, pcEnvironment, state)
-                .then(() => {
-                    authenticated = true;
-                    return new platformClient.UsersApi().getUsersMe({expand: ['groups']});
-                })
-                .then(profileData => {
-                    setHidden(authenticatingEl, true);
+            let failureEl = document.querySelector('.failure');
+            let retryButton = document.querySelector('.auth-retry');
+            let authInFlight = false;
 
-                    let profileEl = document.querySelector('.user-profile');
-                    renderUserProfile(profileEl, profileData);
-                    setHidden(profileEl, false);
-                })
-                .catch(err => {
-                    setHidden(authenticatingEl, true);
-                    setErrorState(
-                        !authenticated
-                            ? 'Failed to Authenticate with Genesys Cloud - ' + err.message
-                            : 'Failed to fetch/display your profile'
-                    );
-                });
+            function startAuth(interactive) {
+                if (authInFlight) {
+                    return;
+                }
+                authInFlight = true;
+                let authenticated = false;
+                setHidden(retryButton, true);
+                setHidden(failureEl, true);
+                setHidden(authenticatingEl, false);
+                authenticate(client, pcEnvironment, state, { interactive: interactive })
+                    .then(() => {
+                        authenticated = true;
+                        return new platformClient.UsersApi().getUsersMe({expand: ['groups']});
+                    })
+                    .then(profileData => {
+                        setHidden(authenticatingEl, true);
+
+                        let profileEl = document.querySelector('.user-profile');
+                        renderUserProfile(profileEl, profileData);
+                        setHidden(profileEl, false);
+                    })
+                    .catch(err => {
+                        setHidden(authenticatingEl, true);
+                        setErrorState(
+                            !authenticated
+                                ? getAuthFailureMessage(err)
+                                : 'Failed to fetch/display your profile',
+                            !authenticated && isSignInRequired(err)
+                        );
+                    })
+                    .then(function () {
+                        authInFlight = false;
+                    });
+            }
+
+            retryButton.addEventListener('click', () => startAuth(true));
+            startAuth(false);
 
             // ----- Helper Functions
 
             /**
              * Sets the base mode of the app to error and show the provided message
              */
-            function setErrorState(errorMsg) {
+            function setErrorState(errorMsg, showAuthRetry) {
                 let failureEl = document.querySelector('.failure');
-                failureEl.textContent = errorMsg;
+                failureEl.querySelector('.failure-message').textContent = errorMsg;
                 setHidden(failureEl, false);
+                setHidden(document.querySelector('.auth-retry'), !showAuthRetry);
+                if (showAuthRetry) {
+                    // Signs in if the popup finishes after the timeout
+                    watchForSignIn(() => startAuth(false));
+                }
             }
 
             /**
